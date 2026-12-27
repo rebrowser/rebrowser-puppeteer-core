@@ -21,6 +21,10 @@ import {
   getSourcePuppeteerURLIfAvailable,
   getSourceUrlComment,
   isString,
+  rebrowserGetUserGesture,
+  rebrowserSetUserGesture,
+  RebrowserCommandLineScript,
+  UTILITY_WORLD_NAME,
 } from '../common/util.js';
 import type {PuppeteerInjectedUtil} from '../injected/injected.js';
 import {AsyncIterableUtil} from '../util/AsyncIterableUtil.js';
@@ -38,6 +42,8 @@ import {
   createEvaluationError,
   valueFromPrimitiveRemoteObject,
 } from './utils.js';
+
+let rebrowserFallbackWarned = false;
 
 /**
  * @internal
@@ -97,6 +103,7 @@ export class ExecutionContext
   #client: CDPSession;
   #world: IsolatedWorld;
   #id: number;
+  _frameId: any;
   #name?: string;
 
   readonly #disposables = new DisposableStack();
@@ -116,16 +123,22 @@ export class ExecutionContext
     if (contextPayload.name) {
       this.#name = contextPayload.name;
     }
+    // rebrowser-patches: keep frameId to use later
+    if (contextPayload.auxData?.frameId) {
+      this._frameId = contextPayload.auxData?.frameId;
+    }
     const clientEmitter = this.#disposables.use(new EventEmitter(this.#client));
     clientEmitter.on('Runtime.bindingCalled', this.#onBindingCalled.bind(this));
-    clientEmitter.on('Runtime.executionContextDestroyed', async event => {
-      if (event.executionContextId === this.#id) {
+    if (process.env['REBROWSER_PATCHES_RUNTIME_FIX_MODE'] === '0') {
+      clientEmitter.on('Runtime.executionContextDestroyed', async event => {
+        if (event.executionContextId === this.#id) {
+          this[disposeSymbol]();
+        }
+      });
+      clientEmitter.on('Runtime.executionContextsCleared', async () => {
         this[disposeSymbol]();
-      }
-    });
-    clientEmitter.on('Runtime.executionContextsCleared', async () => {
-      this[disposeSymbol]();
-    });
+      });
+    }
     clientEmitter.on('Runtime.consoleAPICalled', this.#onConsoleAPI.bind(this));
     clientEmitter.on(CDPSessionEvent.Disconnected, () => {
       this[disposeSymbol]();
@@ -235,7 +248,11 @@ export class ExecutionContext
    */
   get puppeteerUtil(): Promise<JSHandle<PuppeteerInjectedUtil>> {
     let promise = Promise.resolve() as Promise<unknown>;
-    if (!this.#bindingsInstalled) {
+    // rebrowser-patches: these bindings are globals that the page can see, and only ARIA queries use them, which never run
+    // in the page's own world, the one without a name (see ElementHandle.$$)
+    const isPageWorld =
+      !this.#name && process.env['REBROWSER_PATCHES_RUNTIME_FIX_MODE'] !== '0';
+    if (!this.#bindingsInstalled && !isPageWorld) {
       promise = Promise.all([
         this.#addBindingWithoutThrowing(
           ExecutionContext.getOrCreateAriaQuerySelectorBinding(this.#logger),
@@ -253,7 +270,10 @@ export class ExecutionContext
         });
       }
       this.#puppeteerUtil = promise.then(() => {
-        return this.evaluateHandle(script) as Promise<
+        // rebrowser-patches: loading Puppeteer's own script is not an action
+        return this.evaluateHandle(
+          rebrowserSetUserGesture(new String(script), false) as string,
+        ) as Promise<
           JSHandle<PuppeteerInjectedUtil>
         >;
       });
@@ -380,6 +400,278 @@ export class ExecutionContext
     return await this.#evaluate(false, pageFunction, ...args);
   }
 
+  // rebrowser-patches: how a binding answers the page: without a user gesture (see rebrowserSetUserGesture()) and only in
+  // the document that called it
+  forBindingCall(): ExecutionContext {
+    const evaluate = async (returnByValue: any, pageFunction: any, args: unknown[]) => {
+      if (this.#world.context !== this) {
+        throw new Error('Execution context was destroyed.');
+      }
+      return await this.#evaluate(returnByValue, rebrowserSetUserGesture(pageFunction, false), ...args);
+    };
+    const context = {
+      forBindingCall: () => {
+        return context;
+      },
+      evaluate: (pageFunction: any, ...args: unknown[]) => {
+        return evaluate(true, pageFunction, args);
+      },
+      evaluateHandle: (pageFunction: any, ...args: unknown[]) => {
+        return evaluate(false, pageFunction, args);
+      },
+    } as unknown as ExecutionContext;
+    return context;
+  }
+
+  async __re__getMainWorld({ client, frameId, isWorker = false }: any) {
+    // rebrowser-patches: learn the main world's context id without running anything in the page, so there is
+    // nothing for page scripts to notice. Only if that can't work (e.g. Chrome changes its object id format), fall back
+    // to the binding handshake.
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const contextId = await this.__re__getMainWorldIdByObject({ client, frameId, isWorker });
+        if (contextId)
+          return contextId;
+        break;
+      } catch (error: any) {
+        process.env['REBROWSER_PATCHES_DEBUG'] && console.log(`[rebrowser-patches][getMainWorld] object lookup failed (attempt = ${attempt}):`, error);
+        // A frame that goes away or navigates during the lookup is no reason for the handshake, which touches every
+        // frame of the page: give up if the frame or the target is gone, else look again. Only a Chrome that doesn't know one
+        // of the commands needs the handshake.
+        const message = String(error?.message);
+        if (/wasn't found|not (supported|implemented|allowed)/i.test(message))
+          break;
+        if (attempt >= 5 || /No frame for given id|Session with given id|closed|crashed/i.test(message))
+          throw error;
+      }
+    }
+    if (!rebrowserFallbackWarned) {
+      rebrowserFallbackWarned = true;
+      console.warn('[rebrowser-patches] could not look up the page\'s context id without touching the page; falling back to a binding handshake that page scripts can notice. Please report this with your Chrome version. REBROWSER_PATCHES_RUNTIME_FIX_MODE=alwaysIsolated avoids it.');
+    }
+    return this.__re__getMainWorldByBinding({ client, frameId, isWorker });
+  }
+  // A worker evaluates `this` in its only context. A frame reads `document` in Puppeteer's own world and resolves that
+  // node again without a context, which lands in the frame's main world. Either way the remote object id is
+  // "<isolate>.<contextId>.<id>".
+  async __re__getMainWorldIdByObject({ client, frameId, isWorker }: any) {
+    const objectGroup = 'g' + Math.random().toString(36).slice(2);
+    let objectId: string | undefined;
+    try {
+      if (isWorker) {
+        objectId = (await client.send('Runtime.evaluate', { expression: 'this', objectGroup })).result.objectId;
+      } else {
+        const { executionContextId } = await client.send('Page.createIsolatedWorld', { frameId, worldName: UTILITY_WORLD_NAME, grantUniveralAccess: true });
+        const { result } = await client.send('Runtime.evaluate', { expression: 'document', contextId: executionContextId, objectGroup });
+        const { node } = await client.send('DOM.describeNode', { objectId: result.objectId });
+        objectId = (await client.send('DOM.resolveNode', { backendNodeId: node.backendNodeId, objectGroup })).object.objectId;
+      }
+    } finally {
+      client.send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => {});
+    }
+    const match = /^-?\d+\.(\d+)\.\d+$/.exec(objectId || '');
+    process.env['REBROWSER_PATCHES_DEBUG'] && console.log(`[rebrowser-patches][getMainWorldIdByObject] frameId = ${frameId}, objectId = ${objectId}`);
+    return match ? Number(match[1]) : undefined;
+  }
+  async __re__getMainWorldByBinding({ client, frameId, isWorker = false }: any) {
+    let contextId: any;
+    let identifier: any;
+
+    // random name to make it harder to detect for any 3rd party script by watching window object and events
+    const randomName = [...Array(Math.floor(Math.random() * (10 + 1)) + 10)].map(() => Math.random().toString(36)[2]).join('');
+    process.env['REBROWSER_PATCHES_DEBUG'] && console.log(`[rebrowser-patches][getMainWorld] binding name = ${randomName}`);
+
+    // add the binding
+    await client.send('Runtime.addBinding', {
+      name: randomName,
+    });
+
+    // listen for 'Runtime.bindingCalled' event
+    const bindingCalledHandler = ({ name, payload, executionContextId }: any) => {
+      process.env['REBROWSER_PATCHES_DEBUG'] && console.log('[rebrowser-patches][bindingCalledHandler]', {
+        name,
+        payload,
+        executionContextId
+      });
+      if (contextId > 0) {
+        // already acquired the id
+        return;
+      }
+      if (name !== randomName) {
+        // ignore irrelevant bindings
+        return;
+      }
+      if (payload !== frameId) {
+        // ignore irrelevant frames
+        return;
+      }
+      contextId = executionContextId;
+      // remove this listener
+      client.off('Runtime.bindingCalled', bindingCalledHandler);
+    };
+    client.on('Runtime.bindingCalled', bindingCalledHandler);
+
+    try {
+      if (isWorker) {
+        // workers don't support `Page.addScriptToEvaluateOnNewDocument` and `Page.createIsolatedWorld`, but there are no iframes inside of them, so it's safe to just use Runtime.evaluate
+        await client.send('Runtime.evaluate', {
+          expression: `this['${randomName}']('${frameId}')`,
+        });
+      } else {
+        // we could call the binding right from `addScriptToEvaluateOnNewDocument`, but this way it will be called in all existing frames and it's hard to distinguish children from the parent
+        // use `window`, not `self`: pages can reassign `self` (or make it throw, e.g. LavaMoat scuttling), `window` is unforgeable
+        ({ identifier } = await client.send('Page.addScriptToEvaluateOnNewDocument', {
+          source: `document.addEventListener('${randomName}', (e) => e.detail && window['${randomName}'](e.detail.frameId), { once: true })`,
+          runImmediately: true,
+        }));
+
+        // create new isolated world for this frame
+        const createIsolatedWorldResult = await client.send('Page.createIsolatedWorld', {
+          frameId,
+          // use randomName for worldName to distinguish from normal utility world
+          worldName: randomName,
+          grantUniveralAccess: true,
+        });
+
+        // emit event in the specific frame from the isolated world
+        await client.send('Runtime.evaluate', {
+          expression: `document.dispatchEvent(new CustomEvent('${randomName}', { detail: { frameId: '${frameId}' } }))`,
+          contextId: createIsolatedWorldResult.executionContextId,
+        });
+      }
+    } finally {
+      // don't leave the handshake behind: a native function with a random name on the global object is easy to spot,
+      // and the binding and the listener were added to every document of this session (an event without details uses
+      // up the listener)
+      const ignore = () => {};
+      client.off('Runtime.bindingCalled', bindingCalledHandler);
+      client.send('Runtime.removeBinding', { name: randomName }).catch(ignore);
+      if (identifier)
+        client.send('Page.removeScriptToEvaluateOnNewDocument', { identifier }).catch(ignore);
+      if (isWorker) {
+        client.send('Runtime.evaluate', { expression: `delete this['${randomName}']` }).catch(ignore);
+      } else {
+        client.send('Page.addScriptToEvaluateOnNewDocument', { source: `delete window['${randomName}']; document.dispatchEvent(new CustomEvent('${randomName}'))`, runImmediately: true })
+            .then((script: any) => client.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: script.identifier }))
+            .catch(ignore);
+      }
+    }
+
+    process.env['REBROWSER_PATCHES_DEBUG'] && console.log(`[rebrowser-patches][getMainWorld] result:`, { contextId });
+    return contextId;
+  }
+  async __re__getIsolatedWorld({ client, frameId, worldName }: any) {
+    const createIsolatedWorldResult = await client.send('Page.createIsolatedWorld', {
+      frameId,
+      worldName,
+      grantUniveralAccess: true,
+    });
+    process.env['REBROWSER_PATCHES_DEBUG'] && console.log(`[rebrowser-patches][getIsolatedWorld] result:`, createIsolatedWorldResult);
+    return createIsolatedWorldResult.executionContextId;
+  }
+  // rebrowser-patches: get context id if it's missing. Concurrent callers share one lookup: each one would create its own
+  // isolated world, and handles from one world don't work in another.
+  #acquiring?: Promise<void>;
+  async acquireContextId(): Promise<void> {
+    if (this.#id < 0) {
+      this.#acquiring ??= this.#acquireContextId().finally(() => {
+        this.#acquiring = undefined;
+      });
+      await this.#acquiring;
+    }
+  }
+  async #acquireContextId(tryCount = 1): Promise<any> {
+    const fixMode = process.env['REBROWSER_PATCHES_RUNTIME_FIX_MODE'] || 'addBinding'
+    process.env['REBROWSER_PATCHES_DEBUG'] && console.log(`[rebrowser-patches][acquireContextId] id = ${this.#id}, name = ${this.#name}, fixMode = ${fixMode}, tryCount = ${tryCount}`)
+
+    let contextId: any
+    let tryAgain = true;
+    let errorMessage = 'N/A'
+    if (fixMode === 'addBinding') {
+      try {
+        if (this.#id === -2) {
+          // isolated world
+          contextId = await this.__re__getIsolatedWorld({
+            client: this.#client,
+            frameId: this._frameId,
+            worldName: this.#name,
+          })
+        } else {
+          // main world
+          contextId = await this.__re__getMainWorld({
+            client: this.#client,
+            frameId: this._frameId,
+            isWorker: this.#id === -3,
+          })
+        }
+      } catch (error: any) {
+        process.env['REBROWSER_PATCHES_DEBUG'] && console.error('[rebrowser-patches][acquireContextId] error:', error)
+        errorMessage = error.message
+        if (error instanceof Error) {
+          if (
+            error.message.includes('No frame for given id found') ||
+            error.message.includes('Target closed') ||
+            error.message.includes('Session closed')
+          ) {
+            // target doesn't exist anymore, don't try again
+            tryAgain = false
+          }
+        }
+
+        this.#logger?.(DEBUG_PREFIXES.error)?.(error);
+      }
+    } else if (fixMode === 'alwaysIsolated') {
+      if (this.#id === -3) {
+        throw new Error('[rebrowser-patches] web workers are not supported in alwaysIsolated mode')
+      }
+
+      contextId = await this.__re__getIsolatedWorld({
+        client: this.#client,
+        frameId: this._frameId,
+        worldName: this.#name,
+      })
+    } else if (fixMode === 'enableDisable') {
+      const executionContextCreatedHandler = ({ context }: any) => {
+        process.env['REBROWSER_PATCHES_DEBUG'] && console.log(`[rebrowser-patches][executionContextCreated] this.#id = ${this.#id}, name = ${this.#name}, contextId = ${contextId}, event.context.id = ${context.id}`)
+
+        if (contextId > 0) {
+          // already acquired the id
+          return
+        }
+
+        if (this.#id === -1) {
+          // main world of this frame
+          if (context.auxData && context.auxData['isDefault'] && context.auxData['frameId'] === this._frameId) {
+            contextId = context.id
+          }
+        } else if (this.#id === -2) {
+          // utility world of this frame
+          if (this.#name === context.name && context.auxData?.['frameId'] === this._frameId) {
+            contextId = context.id
+          }
+        } else if (this.#id === -3) {
+          // web worker
+          contextId = context.id
+        }
+      }
+
+      this.#client.on('Runtime.executionContextCreated', executionContextCreatedHandler)
+      await this.#client.send('Runtime.enable')
+      await this.#client.send('Runtime.disable')
+      this.#client.off('Runtime.executionContextCreated', executionContextCreatedHandler)
+    }
+
+    if (!contextId) {
+      if (!tryAgain || tryCount >= 3) {
+        throw new Error(`[rebrowser-patches] acquireContextId failed (tryAgain = ${tryAgain}, tryCount = ${tryCount}), errorMessage: ${errorMessage}`)
+      }
+      process.env['REBROWSER_PATCHES_DEBUG'] && console.log(`[rebrowser-patches][acquireContextId] failed, try again (tryCount = ${tryCount})`)
+      return this.#acquireContextId(tryCount + 1)
+    }
+
+    this.#id = contextId
+  }
+
   async #evaluate<
     Params extends unknown[],
     Func extends EvaluateFunc<Params> = EvaluateFunc<Params>,
@@ -404,6 +696,30 @@ export class ExecutionContext
     pageFunction: Func | string,
     ...args: Params
   ): Promise<HandleFor<Awaited<ReturnType<Func>>> | Awaited<ReturnType<Func>>> {
+    // rebrowser-patches: the context id is missing, look it up. The next document may belong to another site, so if this one
+    // is replaced meanwhile, the call must not go on there.
+    if (this.#id < 0) {
+      const error = await this.acquireContextId().then(
+        () => {
+          return undefined;
+        },
+        (error: Error) => {
+          return error;
+        },
+      );
+      if (
+        this.#world.context !== this ||
+        error?.message.includes('No frame for given id found')
+      ) {
+        throw new Error(
+          'Execution context was destroyed, most likely because of a navigation.',
+        );
+      }
+      if (error) {
+        throw error;
+      }
+    }
+
     const sourceUrlComment = getSourceUrlComment(
       getSourcePuppeteerURLIfAvailable(pageFunction)?.toString() ??
         PuppeteerURL.INTERNAL_URL,
@@ -422,7 +738,10 @@ export class ExecutionContext
           contextId,
           returnByValue,
           awaitPromise: true,
-          userGesture: true,
+          userGesture: rebrowserGetUserGesture(pageFunction, !this.#name),
+          ...((pageFunction as any) instanceof RebrowserCommandLineScript && {
+            includeCommandLineAPI: true,
+          }),
         })
         .catch(rewriteError);
 
@@ -467,7 +786,7 @@ export class ExecutionContext
             }),
         returnByValue,
         awaitPromise: true,
-        userGesture: true,
+        userGesture: rebrowserGetUserGesture(pageFunction, !this.#name),
       });
     } catch (error) {
       if (

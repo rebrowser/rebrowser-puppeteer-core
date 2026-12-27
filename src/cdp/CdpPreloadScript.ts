@@ -21,6 +21,8 @@ export class CdpPreloadScript {
   #id: string;
   #source: string;
   #frameToId = new WeakMap<CdpFrame, string>();
+  // rebrowser-patches: see rebrowserAddPageBinding()
+  _rebrowserIsCommandLineScript = false;
 
   constructor(mainFrame: CdpFrame, id: string, source: string) {
     this.#id = id;

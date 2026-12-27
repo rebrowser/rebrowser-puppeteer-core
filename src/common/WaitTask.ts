@@ -101,10 +101,13 @@ export class WaitTask<T = unknown> {
     this.#reruns.length = 0;
     const controller = new AbortController();
     this.#reruns.push(controller);
+    // rebrowser-patches: contexts are created on demand and outlive navigations, so a run may get its poller after another
+    // run has replaced it. Only the last run may start one, or the predicate is called twice as often and never stops.
+    let poller: JSHandle<Poller<T>>;
     try {
       switch (this.#polling) {
         case 'raf':
-          this.#poller = await this.#world.evaluateHandle(
+          poller = await this.#world.evaluateHandle(
             ({RAFPoller, createFunction}, fn, ...args) => {
               const fun = createFunction(fn);
               return new RAFPoller(() => {
@@ -119,7 +122,7 @@ export class WaitTask<T = unknown> {
           );
           break;
         case 'mutation':
-          this.#poller = await this.#world.evaluateHandle(
+          poller = await this.#world.evaluateHandle(
             ({MutationPoller, createFunction}, root, fn, ...args) => {
               const fun = createFunction(fn);
               return new MutationPoller(() => {
@@ -135,7 +138,7 @@ export class WaitTask<T = unknown> {
           );
           break;
         default:
-          this.#poller = await this.#world.evaluateHandle(
+          poller = await this.#world.evaluateHandle(
             ({IntervalPoller, createFunction}, ms, fn, ...args) => {
               const fun = createFunction(fn);
               return new IntervalPoller(() => {
@@ -151,6 +154,15 @@ export class WaitTask<T = unknown> {
           );
           break;
       }
+
+      if (
+        controller.signal.aborted &&
+        process.env['REBROWSER_PATCHES_RUNTIME_FIX_MODE'] !== '0'
+      ) {
+        await poller.dispose();
+        return;
+      }
+      this.#poller = poller;
 
       // Avoid starting a poller created after the task has already terminated.
       if (this.#result.finished()) {

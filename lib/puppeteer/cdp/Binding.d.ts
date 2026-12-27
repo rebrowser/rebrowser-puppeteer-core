@@ -8,6 +8,8 @@ export interface BindingOptions {
     ownsArguments?: boolean;
     /** Whether to dispose a returned handle after forwarding it to the page. */
     ownsResult?: boolean;
+    /** rebrowser-patches: what the name in the page starts with, if it isn't CDP_BINDING_PREFIX. */
+    prefix?: string;
 }
 /**
  * @internal

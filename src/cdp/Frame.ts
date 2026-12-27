@@ -16,7 +16,12 @@ import type {HTTPResponse} from '../api/HTTPResponse.js';
 import type {WaitTimeoutOptions} from '../api/Page.js';
 import {DEBUG_PREFIXES, type Logger} from '../common/Debug.js';
 import {UnsupportedOperation} from '../common/Errors.js';
-import {fromAbortSignal} from '../common/util.js';
+import {
+  fromAbortSignal,
+  RebrowserCommandLineScript,
+  rebrowserSetUserGesture,
+  UTILITY_WORLD_NAME,
+} from '../common/util.js';
 import type {Realm} from '../puppeteer-core.js';
 import {Deferred} from '../util/Deferred.js';
 import {disposeSymbol} from '../util/disposable.js';
@@ -48,6 +53,67 @@ export class CdpFrame extends Frame {
 
   _frameManager: FrameManager;
   _loaderId = '';
+  // rebrowser-patches: a new frame has an empty document until its page arrives. Runtime events would tell about contexts only
+  // then, or when another frame looks into the empty document before. So what runs in the frame waits for one of both.
+  _rebrowserIsNew = true;
+  // tells calls of exposed functions apart, see rebrowserAddPageBinding()
+  _rebrowserKey?: string;
+  // a frame that moves to another process starts there with an empty document, too
+  _rebrowserEmptyLoaderId?: string;
+  _rebrowserSetReady(isNewDocument = false): void {
+    if (
+      !isNewDocument &&
+      (!this._rebrowserIsNew || this.worlds[MAIN_WORLD].context)
+    ) {
+      return;
+    }
+    this._rebrowserIsNew = false;
+    if (process.env['REBROWSER_PATCHES_RUNTIME_FIX_MODE'] !== '0') {
+      this.worlds[MAIN_WORLD]._rebrowserCreateContext();
+      this.worlds[PUPPETEER_WORLD]._rebrowserCreateContext();
+    }
+  }
+  // The script for new documents in Puppeteer's own world (see FrameManager) runs when the page's world is created. If that was
+  // before Puppeteer connected, only what the page has put into the document can tell.
+  async _rebrowserIsUsed(wait = false): Promise<boolean> {
+    const client = this.#client;
+    const {executionContextId} = await client.send('Page.createIsolatedWorld', {
+      frameId: this._id,
+      worldName: UTILITY_WORLD_NAME,
+      grantUniveralAccess: true,
+    });
+    const {result} = await client.send(
+      'Runtime.evaluate',
+      {
+        expression: `(empty => globalThis.usedDocument === empty || !!(empty.head?.firstChild || empty.body?.firstChild) || ${wait} && new Promise(resolve => {
+          globalThis.onUsed = () => resolve(document === empty);
+        }))(document)`,
+        contextId: executionContextId,
+        awaitPromise: wait,
+        returnByValue: true,
+      },
+      // the page may take longer than protocolTimeout
+      wait ? {timeout: 0} : undefined,
+    );
+    // the answer may be about the next document
+    await this._frameManager._rebrowserEventsHandled();
+    if (result.value === true && client === this.#client && !this.#detached) {
+      this._rebrowserSetReady();
+    }
+    return !this._rebrowserIsNew;
+  }
+  #rebrowserWatching?: CDPSession;
+  _rebrowserWatch(): void {
+    // Runtime.enable creates the worlds of all frames, so the enableDisable mode can only wait for the page
+    if (
+      this.#rebrowserWatching !== this.#client &&
+      process.env['REBROWSER_PATCHES_RUNTIME_FIX_MODE'] !== 'enableDisable'
+    ) {
+      this.#rebrowserWatching = this.#client;
+      // If the page comes first, this fails or tells that the document is another one.
+      this._rebrowserIsUsed(true).catch(() => {});
+    }
+  }
   _lifecycleEvents = new Set<string>();
 
   override _id: string;
@@ -139,6 +205,8 @@ export class CdpFrame extends Frame {
   }
 
   updateClient(client: CDPSession): void {
+    // rebrowser-patches: the document that is still there keeps its contexts, the next one arrives in the new session
+    this._rebrowserIsNew ||= client !== this.#client;
     this.#client = client;
   }
 
@@ -377,9 +445,47 @@ export class CdpFrame extends Frame {
       'Page.addScriptToEvaluateOnNewDocument',
       {
         source: preloadScript.source,
+        ...(preloadScript._rebrowserIsCommandLineScript && {
+          includeCommandLineAPI: true,
+        }),
       },
     );
     preloadScript.setIdForFrame(this, identifier);
+  }
+
+  // rebrowser-patches: for scripts of Puppeteer itself. If the document is replaced meanwhile, they go on in the next one,
+  // which code of the caller must not do (see ExecutionContext.#evaluate()).
+  async #rebrowserEvaluate(
+    pageFunction: string | ((...args: any[]) => unknown),
+    ...args: unknown[]
+  ): Promise<unknown> {
+    // the page that is still to come gets the scripts for new documents
+    if (
+      this._rebrowserIsNew &&
+      process.env['REBROWSER_PATCHES_RUNTIME_FIX_MODE'] !== '0' &&
+      !(await this._rebrowserIsUsed().catch(() => {
+        return !this._rebrowserIsNew;
+      }))
+    ) {
+      return;
+    }
+    for (let triesLeft = 3; ; triesLeft--) {
+      const client = this.#client;
+      try {
+        return await this.evaluate(pageFunction, ...args);
+      } catch (error) {
+        if (
+          !triesLeft ||
+          process.env['REBROWSER_PATCHES_RUNTIME_FIX_MODE'] === '0' ||
+          (client === this.#client &&
+            !(error as Error).message.includes(
+              'Execution context was destroyed',
+            ))
+        ) {
+          throw error;
+        }
+      }
+    }
   }
 
   @throwIfDetached
@@ -389,13 +495,28 @@ export class CdpFrame extends Frame {
     if (this !== this._frameManager.mainFrame() && !this._hasStartedLoading) {
       return;
     }
+    const isPatched = process.env['REBROWSER_PATCHES_RUNTIME_FIX_MODE'] !== '0';
     await Promise.all([
-      this.#client.send('Runtime.addBinding', {
-        name: CDP_BINDING_PREFIX + binding.name,
-      }),
-      this.evaluate(binding.initSource).catch(error => {
-        this.#logger?.(DEBUG_PREFIXES.error)?.(error);
-      }),
+      !isPatched &&
+        this.#client.send('Runtime.addBinding', {
+          name: CDP_BINDING_PREFIX + binding.name,
+        }),
+      this.#rebrowserEvaluate(
+        rebrowserSetUserGesture(
+          isPatched
+            ? new RebrowserCommandLineScript(binding.initSource)
+            : new String(binding.initSource),
+          false,
+        ) as string,
+      )
+        .then(key => {
+          if (key) {
+            this._rebrowserKey = String(key);
+          }
+        })
+        .catch(error => {
+          this.#logger?.(DEBUG_PREFIXES.error)?.(error);
+        }),
     ]);
   }
 
@@ -407,14 +528,18 @@ export class CdpFrame extends Frame {
       return;
     }
     await Promise.all([
-      this.#client.send('Runtime.removeBinding', {
-        name: CDP_BINDING_PREFIX + binding.name,
-      }),
-      this.evaluate(name => {
-        // Removes the dangling Puppeteer binding wrapper.
-        // @ts-expect-error: In a different context.
-        globalThis[name] = undefined;
-      }, binding.name).catch(error => {
+      process.env['REBROWSER_PATCHES_RUNTIME_FIX_MODE'] === '0' &&
+        this.#client.send('Runtime.removeBinding', {
+          name: CDP_BINDING_PREFIX + binding.name,
+        }),
+      this.#rebrowserEvaluate(
+        rebrowserSetUserGesture((name: string) => {
+          // Removes the dangling Puppeteer binding wrapper.
+          // @ts-expect-error: In a different context.
+          globalThis[name] = undefined;
+        }, false),
+        binding.name,
+      ).catch(error => {
         this.#logger?.(DEBUG_PREFIXES.error)?.(error);
       }),
     ]);
@@ -439,6 +564,12 @@ export class CdpFrame extends Frame {
   }
 
   _onLifecycleEvent(loaderId: string, name: string): void {
+    if (
+      (name === 'DOMContentLoaded' || name === 'load') &&
+      loaderId !== this._rebrowserEmptyLoaderId
+    ) {
+      this._rebrowserSetReady();
+    }
     if (name === 'init') {
       this._loaderId = loaderId;
       this._lifecycleEvents.clear();
@@ -447,6 +578,7 @@ export class CdpFrame extends Frame {
   }
 
   _onLoadingStopped(): void {
+    this._rebrowserSetReady();
     this._lifecycleEvents.add('DOMContentLoaded');
     this._lifecycleEvents.add('load');
   }

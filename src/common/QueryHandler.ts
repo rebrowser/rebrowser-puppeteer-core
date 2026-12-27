@@ -16,6 +16,7 @@ import {TimeoutError} from './Errors.js';
 import {transposeIterableHandle} from './HandleIterator.js';
 import {LazyArg} from './LazyArg.js';
 import type {Awaitable, AwaitableIterable} from './types.js';
+import {rebrowserSetUserGesture} from './util.js';
 
 /**
  * @internal
@@ -107,7 +108,7 @@ export class QueryHandler {
     selector: string,
   ): AwaitableIterable<ElementHandle<Node>> {
     using handle = await element.evaluateHandle(
-      this._querySelectorAll,
+      rebrowserSetUserGesture(this._querySelectorAll, false),
       selector,
       LazyArg.create(context => {
         return context.puppeteerUtil;
@@ -126,7 +127,7 @@ export class QueryHandler {
     selector: string,
   ): Promise<ElementHandle<Node> | null> {
     using result = await element.evaluateHandle(
-      this._querySelector,
+      rebrowserSetUserGesture(this._querySelector, false),
       selector,
       LazyArg.create(context => {
         return context.puppeteerUtil;

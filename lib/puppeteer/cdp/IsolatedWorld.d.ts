@@ -14,10 +14,9 @@ import { EventEmitter } from '../common/EventEmitter.js';
 import type { TimeoutSettings } from '../common/TimeoutSettings.js';
 import type { EvaluateFunc, HandleFor } from '../common/types.js';
 import { disposeSymbol } from '../util/disposable.js';
-import type { ExecutionContext } from './ExecutionContext.js';
+import { ExecutionContext } from './ExecutionContext.js';
 import type { CdpFrame } from './Frame.js';
-import type { PUPPETEER_WORLD } from './IsolatedWorlds.js';
-import type { MAIN_WORLD } from './IsolatedWorlds.js';
+import { MAIN_WORLD, PUPPETEER_WORLD } from './IsolatedWorlds.js';
 import { CdpWebWorker } from './WebWorker.js';
 /**
  * @internal
@@ -56,6 +55,8 @@ export declare class IsolatedWorld extends Realm {
     setContext(context: ExecutionContext): void;
     hasContext(): boolean;
     get context(): ExecutionContext | undefined;
+    _rebrowserCreateContext(): ExecutionContext;
+    _rebrowserWarmUp(): Promise<void>;
     evaluateHandle<Params extends unknown[], Func extends EvaluateFunc<Params> = EvaluateFunc<Params>>(pageFunction: Func | string, ...args: Params): Promise<HandleFor<Awaited<ReturnType<Func>>>>;
     evaluate<Params extends unknown[], Func extends EvaluateFunc<Params> = EvaluateFunc<Params>>(pageFunction: Func | string, ...args: Params): Promise<Awaited<ReturnType<Func>>>;
     adoptBackendNode(backendNodeId?: Protocol.DOM.BackendNodeId): Promise<JSHandle<Node>>;

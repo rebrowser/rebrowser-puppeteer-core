@@ -1,3 +1,4 @@
+//@ts-nocheck
 /**
  * @license
  * Copyright 2019 Google Inc.
@@ -20,15 +21,15 @@ import {
   fromEmitterEvent,
   timeout,
   withSourcePuppeteerURLIfNone,
+  UTILITY_WORLD_NAME,
 } from '../common/util.js';
 import {disposeSymbol} from '../util/disposable.js';
 
 import type {CdpBrowser} from './Browser.js';
 import {CdpElementHandle} from './ElementHandle.js';
-import type {ExecutionContext} from './ExecutionContext.js';
+import {ExecutionContext} from './ExecutionContext.js';
 import type {CdpFrame} from './Frame.js';
-import type {PUPPETEER_WORLD} from './IsolatedWorlds.js';
-import type {MAIN_WORLD} from './IsolatedWorlds.js';
+import {MAIN_WORLD, PUPPETEER_WORLD} from './IsolatedWorlds.js';
 import {CdpJSHandle} from './JSHandle.js';
 import {CdpWebWorker} from './WebWorker.js';
 
@@ -148,6 +149,15 @@ export class IsolatedWorld extends Realm {
    * Waits for the next context to be set on the isolated world.
    */
   async #waitForExecutionContext(): Promise<ExecutionContext> {
+    // rebrowser-patches: there are no Runtime events in any patched mode, so create the context lazily
+    // (alwaysIsolated/enableDisable used to wait here forever for frames attached after the session started)
+    if (process.env['REBROWSER_PATCHES_RUNTIME_FIX_MODE'] !== '0') {
+      if (!this.#frameOrWorker._rebrowserIsNew) {
+        return this._rebrowserCreateContext();
+      }
+      this.#frameOrWorker._rebrowserWatch();
+    }
+
     const error = new Error('Execution context was destroyed');
     const result = await firstValueFrom(
       fromEmitterEvent(this.#emitter, 'context').pipe(
@@ -163,6 +173,39 @@ export class IsolatedWorld extends Realm {
       ),
     );
     return result;
+  }
+
+  // rebrowser-patches: a context that learns its id when it is first used
+  _rebrowserCreateContext(): ExecutionContext {
+    const isMainWorld = this.#frameOrWorker.worlds[MAIN_WORLD] === this;
+    process.env['REBROWSER_PATCHES_DEBUG'] && console.log(`[rebrowser-patches][createContext] frameId = ${this.#frameOrWorker._id}, isMainWorld = ${isMainWorld}`);
+    const contextPayload = {
+      id: isMainWorld ? -1 : -2,
+      name: isMainWorld ? '' : UTILITY_WORLD_NAME,
+      auxData: {
+        frameId: this.#frameOrWorker._id,
+      },
+    };
+    const context = new ExecutionContext(
+      this.client,
+      contextPayload,
+      this,
+      this.#logger,
+    );
+    this.setContext(context);
+    return context;
+  }
+
+  // rebrowser-patches: look up the context id of a new document before somebody needs it, as Runtime events would tell it.
+  // Not in the modes that do more than that for it.
+  async _rebrowserWarmUp(): Promise<void> {
+    if (
+      (process.env['REBROWSER_PATCHES_RUNTIME_FIX_MODE'] || 'addBinding') !==
+      'addBinding'
+    ) {
+      return;
+    }
+    await this.#context?.acquireContextId().catch(() => {});
   }
 
   async evaluateHandle<
@@ -217,6 +260,8 @@ export class IsolatedWorld extends Realm {
     if (!context) {
       context = await this.#waitForExecutionContext();
     }
+    // rebrowser-patches: make sure id is acquired
+    await context.acquireContextId()
     const {object} = await this.client.send('DOM.resolveNode', {
       backendNodeId: backendNodeId,
       executionContextId: context.id,

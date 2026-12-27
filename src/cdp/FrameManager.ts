@@ -14,6 +14,7 @@ import type {WebWorker} from '../api/WebWorker.js';
 import {DEBUG_PREFIXES, type Logger} from '../common/Debug.js';
 import {EventEmitter} from '../common/EventEmitter.js';
 import type {TimeoutSettings} from '../common/TimeoutSettings.js';
+import type {BindingPayload} from '../common/types.js';
 import {PuppeteerURL, UTILITY_WORLD_NAME} from '../common/util.js';
 import {assert} from '../util/assert.js';
 import {Deferred} from '../util/Deferred.js';
@@ -37,6 +38,7 @@ import {MAIN_WORLD, PUPPETEER_WORLD} from './IsolatedWorlds.js';
 import {NetworkManager} from './NetworkManager.js';
 import type {CdpPage} from './Page.js';
 import type {CdpTarget} from './Target.js';
+import {rebrowserRandomName} from './utils.js';
 
 const CHROME_EXTENSION_PREFIX = 'chrome-extension://';
 /**
@@ -169,6 +171,8 @@ export class FrameManager extends EventEmitter<FrameManagerEvents> {
       frame.updateId(this.#client.target()._targetId);
       this._frameTree.addFrame(frame);
       frame.updateClient(client);
+      // rebrowser-patches: its page is already there
+      frame._rebrowserSetReady(true);
     }
     this.setupEventListeners(client);
     client.once(CDPSessionEvent.Disconnected, () => {
@@ -221,8 +225,21 @@ export class FrameManager extends EventEmitter<FrameManagerEvents> {
       this.#onFrameStoppedLoading(session, event.frameId);
     });
     session.on('Runtime.executionContextCreated', async event => {
+      if (process.env['REBROWSER_PATCHES_RUNTIME_FIX_MODE'] !== '0') {
+        // rebrowser-patches: ignore default logic
+        return
+      }
       await this.#frameTreeHandled?.valueOrThrow();
       this.#onExecutionContextCreated(event.context, session);
+    });
+    session.on('Console.messageAdded', async ({message}) => {
+      if (message.text.startsWith(this._rebrowserPrefix)) {
+        await this.#frameTreeHandled?.valueOrThrow();
+        void this.#rebrowserOnMessage(
+          session,
+          message.text.slice(this._rebrowserPrefix.length),
+        );
+      }
     });
     session.on('Page.lifecycleEvent', async event => {
       await this.#frameTreeHandled?.valueOrThrow();
@@ -320,9 +337,18 @@ export class FrameManager extends EventEmitter<FrameManagerEvents> {
           this.#frameTreeHandled?.resolve();
         }),
         client.send('Page.setLifecycleEventsEnabled', {enabled: true}),
-        client.send('Runtime.enable').then(() => {
-          return this.#createIsolatedWorld(client, UTILITY_WORLD_NAME);
-        }),
+        this.#bindings.size && this.#rebrowserListen(client),
+        (() => {
+          // rebrowser-patches: skip Runtime.enable
+          if (process.env['REBROWSER_PATCHES_RUNTIME_FIX_MODE'] !== '0') {
+            process.env['REBROWSER_PATCHES_DEBUG'] && console.log('[rebrowser-patches][FrameManager] initialize')
+            return this.#createIsolatedWorld(client, UTILITY_WORLD_NAME)
+          }
+
+          return client.send('Runtime.enable').then(() => {
+            return this.#createIsolatedWorld(client, UTILITY_WORLD_NAME);
+          })
+        })(),
         ...(frame
           ? Array.from(this.#scriptsToEvaluateOnNewDocument.values())
           : []
@@ -345,6 +371,133 @@ export class FrameManager extends EventEmitter<FrameManagerEvents> {
 
       throw error;
     }
+  }
+
+  // rebrowser-patches: events of all frames wait while the frame tree of a new target is read, but answers don't
+  async _rebrowserEventsHandled(): Promise<void> {
+    await this.#frameTreeHandled?.valueOrThrow();
+  }
+
+  // rebrowser-patches: calls of exposed functions arrive as console messages, see rebrowserAddPageBinding()
+  _rebrowserPrefix = rebrowserRandomName();
+  #rebrowserListening = new WeakMap<CDPSession, Promise<unknown>>();
+  async #rebrowserListen(session: CDPSession): Promise<void> {
+    if (process.env['REBROWSER_PATCHES_RUNTIME_FIX_MODE'] === '0') {
+      return;
+    }
+    let listening = this.#rebrowserListening.get(session);
+    if (!listening) {
+      listening = session.send('Console.enable');
+      this.#rebrowserListening.set(session, listening);
+    }
+    await listening;
+  }
+
+  #rebrowserNavigated = new WeakMap<CDPSession, Set<CdpFrame>>();
+  async #rebrowserOnMessage(
+    session: CDPSession,
+    message: string,
+  ): Promise<void> {
+    const [key = ''] = message.split('\n', 1);
+    const content = message.slice(key.length + 1);
+    const frames = this.frames().filter(frame => {
+      return frame.client === session;
+    });
+    if (!content.startsWith('{')) {
+      // The first script of a new document. It runs right after the navigation commits, or when another frame looks into the
+      // empty document of a new frame.
+      const navigated = this.#rebrowserNavigated.get(session);
+      const candidates =
+        content === 'loading'
+          ? [...(navigated ?? [])].slice(-1)
+          : frames.filter(frame => {
+              return !frame._rebrowserKey;
+            });
+      const [frame] = candidates;
+      if (frame && candidates.length === 1) {
+        navigated?.delete(frame);
+        frame._rebrowserKey = key;
+        frame._rebrowserSetReady();
+      }
+      return;
+    }
+    const payload: BindingPayload = JSON.parse(content);
+    const {name, seq, args, isTrivial} = payload;
+    const binding = [...this.#bindings].find(binding => {
+      return binding.name === name;
+    });
+    const caller = this.#rebrowserCaller(
+      key,
+      frames,
+      this._rebrowserPrefix + name,
+      seq,
+    );
+    await binding?.run(caller, seq, args, isTrivial);
+  }
+
+  // Runs what a binding wants to know from its caller, or to tell it, in the document that made the call.
+  #rebrowserCaller(
+    key: string,
+    frames: CdpFrame[],
+    cdpName: string,
+    seq: number,
+  ): ExecutionContext {
+    const getContext = (frame: CdpFrame): ExecutionContext | undefined => {
+      return frame.worlds[MAIN_WORLD].context?.forBindingCall();
+    };
+    const known =
+      frames.length === 1
+        ? frames[0]
+        : frames.find(frame => {
+            return frame._rebrowserKey === key;
+          });
+    // it has just run a script
+    known?._rebrowserSetReady();
+    const candidates = (known ? [known] : frames).map(frame => {
+      return {frame, context: getContext(frame)};
+    });
+    const find = async (): Promise<ExecutionContext> => {
+      if (candidates.length === 1 && candidates[0]!.context) {
+        return candidates[0]!.context;
+      }
+      return await Promise.any(
+        candidates.map(async ({frame, context}) => {
+          if (!context && (await frame._rebrowserIsUsed())) {
+            context = getContext(frame);
+          }
+          const isCaller = await context?.evaluate(
+            (name, seq) => {
+              // @ts-expect-error Code is evaluated in a different context.
+              return !!globalThis[name]?.callbacks.has(seq);
+            },
+            cdpName,
+            seq,
+          );
+          if (!context || !isCaller) {
+            throw new Error('Not the caller');
+          }
+          frame._rebrowserKey = key;
+          return context;
+        }),
+      ).catch(() => {
+        throw new Error('Execution context was destroyed.');
+      });
+    };
+    let found: Promise<ExecutionContext> | undefined;
+    const caller = {
+      forBindingCall: () => {
+        return caller;
+      },
+      evaluate: async (pageFunction: any, ...args: unknown[]) => {
+        return await (await (found ??= find())).evaluate(pageFunction, ...args);
+      },
+      evaluateHandle: async (pageFunction: any, ...args: unknown[]) => {
+        return await (
+          await (found ??= find())
+        ).evaluateHandle(pageFunction, ...args);
+      },
+    } as unknown as ExecutionContext;
+    return caller;
   }
 
   page(): CdpPage {
@@ -433,8 +586,11 @@ export class FrameManager extends EventEmitter<FrameManagerEvents> {
 
   async addExposedFunctionBinding(binding: Binding): Promise<void> {
     this.#bindings.add(binding);
-    await this.#forEachFrame(frame => {
-      return frame.addExposedFunctionBinding(binding);
+    await this.#forEachFrame(async frame => {
+      await Promise.all([
+        this.#rebrowserListen(frame.client),
+        frame.addExposedFunctionBinding(binding),
+      ]);
     });
   }
 
@@ -447,11 +603,13 @@ export class FrameManager extends EventEmitter<FrameManagerEvents> {
 
   async evaluateOnNewDocument(
     source: string,
+    rebrowserIsCommandLineScript = false,
   ): Promise<NewDocumentScriptEvaluation> {
     const {identifier} = await this.mainFrame()
       ._client()
       .send('Page.addScriptToEvaluateOnNewDocument', {
         source,
+        ...(rebrowserIsCommandLineScript && {includeCommandLineAPI: true}),
       });
 
     const preloadScript = new CdpPreloadScript(
@@ -459,6 +617,7 @@ export class FrameManager extends EventEmitter<FrameManagerEvents> {
       identifier,
       source,
     );
+    preloadScript._rebrowserIsCommandLineScript = rebrowserIsCommandLineScript;
 
     this.#scriptsToEvaluateOnNewDocument.set(identifier, preloadScript);
 
@@ -595,7 +754,12 @@ export class FrameManager extends EventEmitter<FrameManagerEvents> {
     }
     const navigatedFrames = this.#navigatedFrames(session);
     if (!navigatedFrames.has(frameTree.frame.id)) {
-      void this.#onFrameNavigated(session, frameTree.frame, 'Navigation');
+      void this.#onFrameNavigated(
+        session,
+        frameTree.frame,
+        'Navigation',
+        true,
+      );
     } else {
       navigatedFrames.delete(frameTree.frame.id);
     }
@@ -669,6 +833,7 @@ export class FrameManager extends EventEmitter<FrameManagerEvents> {
     session: CDPSession,
     framePayload: Protocol.Page.Frame,
     navigationType: Protocol.Page.NavigationType,
+    isFrameTree = false,
   ): Promise<void> {
     const frameId = framePayload.id;
 
@@ -711,6 +876,25 @@ export class FrameManager extends EventEmitter<FrameManagerEvents> {
       this._frameTree.addFrame(frame);
     }
 
+    // rebrowser-patches: there are no Runtime events about the contexts of the new document
+    if (process.env['REBROWSER_PATCHES_RUNTIME_FIX_MODE'] !== '0' && frame) {
+      process.env['REBROWSER_PATCHES_DEBUG'] && console.log(`[rebrowser-patches] onFrameNavigated, navigationType = ${navigationType}, id = ${framePayload.id}, url = ${framePayload.url}`)
+      // ":" is the URL of an empty document in older versions of Chrome
+      if (framePayload.url && framePayload.url !== ':') {
+        // an event about the document in the frame tree may have come first
+        frame._rebrowserSetReady(!isFrameTree || frame._rebrowserIsNew);
+        // see #rebrowserOnMessage()
+        const navigated = this.#rebrowserNavigated.get(session) ?? new Set();
+        this.#rebrowserNavigated.set(session, navigated);
+        navigated.delete(frame);
+        navigated.add(frame);
+        void frame.worlds[MAIN_WORLD]._rebrowserWarmUp();
+        void frame.worlds[PUPPETEER_WORLD]._rebrowserWarmUp();
+      } else {
+        frame._rebrowserEmptyLoaderId = framePayload.loaderId;
+      }
+    }
+
     frame = await this._frameTree.waitForFrame(frameId);
     if (!this.#belongsTo(frame, session)) {
       return;
@@ -729,7 +913,11 @@ export class FrameManager extends EventEmitter<FrameManagerEvents> {
     }
 
     await session.send('Page.addScriptToEvaluateOnNewDocument', {
-      source: `//# sourceURL=${PuppeteerURL.INTERNAL_URL}`,
+      source:
+        // rebrowser-patches: see CdpFrame._rebrowserIsUsed()
+        process.env['REBROWSER_PATCHES_RUNTIME_FIX_MODE'] === '0'
+          ? `//# sourceURL=${PuppeteerURL.INTERNAL_URL}`
+          : 'globalThis.usedDocument = document; globalThis.onUsed?.()',
       worldName: name,
     });
 
@@ -896,6 +1084,7 @@ export class FrameManager extends EventEmitter<FrameManagerEvents> {
       this.#removeFramesRecursively(child);
     }
     this._frameTree.removeFrame(frame);
+    this.#rebrowserNavigated.get(frame.client)?.delete(frame);
     this.emit(FrameManagerEvent.FrameDetached, frame);
     frame.emit(FrameEvent.FrameDetached, frame);
     // Needs to be last to ensure events

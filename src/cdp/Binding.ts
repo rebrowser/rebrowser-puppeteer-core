@@ -19,6 +19,8 @@ export interface BindingOptions {
   ownsArguments?: boolean;
   /** Whether to dispose a returned handle after forwarding it to the page. */
   ownsResult?: boolean;
+  /** rebrowser-patches: what the name in the page starts with, if it isn't CDP_BINDING_PREFIX. */
+  prefix?: string;
 }
 
 /**
@@ -31,6 +33,7 @@ export class Binding {
   #logger: Logger;
   #ownsArguments: boolean;
   #ownsResult: boolean;
+  #prefix: string;
   constructor(
     name: string,
     fn: (...args: unknown[]) => unknown,
@@ -44,6 +47,7 @@ export class Binding {
     this.#logger = logger;
     this.#ownsArguments = options.ownsArguments ?? false;
     this.#ownsResult = options.ownsResult ?? false;
+    this.#prefix = options.prefix ?? CDP_BINDING_PREFIX;
   }
 
   get name(): string {
@@ -68,7 +72,8 @@ export class Binding {
     isTrivial: boolean,
   ): Promise<void> {
     using stack = new DisposableStack();
-    const cdpName = CDP_BINDING_PREFIX + this.#name;
+    const cdpName = this.#prefix + this.#name;
+    context = context.forBindingCall();
     try {
       if (!isTrivial) {
         // Getting non-trivial arguments.

@@ -19,7 +19,11 @@ import type {
   NodeFor,
 } from '../common/types.js';
 import type {KeyInput} from '../common/USKeyboardLayout.js';
-import {isString, withSourcePuppeteerURLIfNone} from '../common/util.js';
+import {
+  isString,
+  rebrowserSetUserGesture,
+  withSourcePuppeteerURLIfNone,
+} from '../common/util.js';
 import {assert} from '../util/assert.js';
 import {AsyncIterableUtil} from '../util/AsyncIterableUtil.js';
 import {throwIfDisposed} from '../util/decorators.js';
@@ -425,7 +429,14 @@ export abstract class ElementHandle<
     selector: Selector,
     options?: QueryOptions,
   ): Promise<Array<ElementHandle<NodeFor<Selector>>>> {
-    if (options?.isolate === false) {
+    // rebrowser-patches: `isolate: false` only makes large results faster. An ARIA query needs bindings that the page could
+    // see in its own world, so it stays in Puppeteer's; the elements are the same.
+    const isAriaQuery =
+      process.env['REBROWSER_PATCHES_RUNTIME_FIX_MODE'] !== '0' &&
+      getQueryHandlerAndSelector(selector).updatedSelector.includes(
+        '"name":"aria"',
+      );
+    if (options?.isolate === false && !isAriaQuery) {
       return await this.#$$impl(selector);
     }
     return await this.#$$(selector);
@@ -1042,7 +1053,7 @@ export abstract class ElementHandle<
       );
     }
 
-    return await this.evaluate((element, vals): string[] => {
+    const selectValues = (element: Node, vals: string[]): string[] => {
       const values = new Set(vals);
       if (!(element instanceof HTMLSelectElement)) {
         throw new Error('Element is not a <select> element.');
@@ -1071,7 +1082,11 @@ export abstract class ElementHandle<
       element.dispatchEvent(new Event('input', {bubbles: true}));
       element.dispatchEvent(new Event('change', {bubbles: true}));
       return [...selectedValues.values()];
-    }, values);
+    };
+    return await this.evaluate(
+      rebrowserSetUserGesture(selectValues, true),
+      values,
+    );
   }
 
   /**
@@ -1157,12 +1172,13 @@ export abstract class ElementHandle<
   @throwIfDisposed()
   @bindIsolatedHandle
   async focus(): Promise<void> {
-    await this.evaluate(element => {
+    const focus = (element: Node) => {
       if (!(element instanceof HTMLElement)) {
         throw new Error('Cannot focus non-HTMLElement');
       }
       return element.focus();
-    });
+    };
+    await this.evaluate(rebrowserSetUserGesture(focus, true));
   }
 
   /**

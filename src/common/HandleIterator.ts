@@ -8,6 +8,7 @@ import type {JSHandle} from '../api/JSHandle.js';
 import {DisposableStack, disposeSymbol} from '../util/disposable.js';
 
 import type {AwaitableIterable, HandleFor} from './types.js';
+import {rebrowserSetUserGesture} from './util.js';
 
 const DEFAULT_BATCH_SIZE = 20;
 
@@ -22,8 +23,8 @@ async function* fastTransposeIteratorHandle<T>(
   iterator: JSHandle<AwaitableIterator<T>>,
   size: number,
 ) {
-  using array = await iterator.evaluateHandle(async (iterator, size) => {
-    const results = [];
+  const takeNext = async (iterator: AwaitableIterator<T>, size: number) => {
+    const results: T[] = [];
     while (results.length < size) {
       const result = await iterator.next();
       if (result.done) {
@@ -32,7 +33,11 @@ async function* fastTransposeIteratorHandle<T>(
       results.push(result.value);
     }
     return results;
-  }, size);
+  };
+  using array = await iterator.evaluateHandle(
+    rebrowserSetUserGesture(takeNext, false),
+    size,
+  );
   const properties = (await array.getProperties()) as Map<string, HandleFor<T>>;
   const handles = properties.values();
   using stack = new DisposableStack();
@@ -67,10 +72,13 @@ type AwaitableIterator<T> = Iterator<T> | AsyncIterator<T>;
 export async function* transposeIterableHandle<T>(
   handle: JSHandle<AwaitableIterable<T>>,
 ): AsyncIterableIterator<HandleFor<T>> {
-  using generatorHandle = await handle.evaluateHandle(iterable => {
+  const iterate = (iterable: AwaitableIterable<T>) => {
     return (async function* () {
       yield* iterable;
     })();
-  });
+  };
+  using generatorHandle = await handle.evaluateHandle(
+    rebrowserSetUserGesture(iterate, false),
+  );
   yield* transposeIteratorHandle(generatorHandle);
 }

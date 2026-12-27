@@ -44,11 +44,19 @@ export declare function addPageBinding(type: string, name: string, prefix: strin
 /**
  * @internal
  */
-export declare const CDP_BINDING_PREFIX = "puppeteer_";
+export declare const rebrowserRandomName: () => string;
+/**
+ * @internal
+ */
+export declare const CDP_BINDING_PREFIX: string;
 /**
  * @internal
  */
 export declare function pageBindingInitString(type: string, name: string): string;
+/**
+ * @internal
+ */
+export declare function rebrowserPageBindingInitString(name: string, prefix: string, isNewDocument: boolean): string;
 /**
  * @internal
  */

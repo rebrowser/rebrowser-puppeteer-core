@@ -134,6 +134,41 @@ export const getSourcePuppeteerURLIfAvailable = <
   return undefined;
 };
 
+// rebrowser-patches: a call with a user gesture gives the page user activation, and a page can see that in navigator.userActivation
+// although nobody touched it. Code of the caller runs in the page's own world and keeps it (a file chooser needs it), and so do
+// actions that change the page. Everything else Puppeteer runs on its own goes without.
+const rebrowserUserGestures = new WeakMap<object, boolean>();
+/**
+ * @internal
+ */
+export const rebrowserSetUserGesture = <T extends object>(
+  pageFunction: T,
+  userGesture: boolean,
+): T => {
+  rebrowserUserGestures.set(pageFunction, userGesture);
+  return pageFunction;
+};
+/**
+ * @internal
+ */
+export const rebrowserGetUserGesture = (
+  pageFunction: unknown,
+  isPageWorld: boolean,
+): boolean => {
+  return (
+    process.env['REBROWSER_PATCHES_RUNTIME_FIX_MODE'] === '0' ||
+    (rebrowserUserGestures.get(pageFunction as object) ?? isPageWorld)
+  );
+};
+
+/**
+ * rebrowser-patches: a script of Puppeteer itself that may use the command line
+ * API of the browser.
+ *
+ * @internal
+ */
+export class RebrowserCommandLineScript extends String {}
+
 /**
  * @internal
  */
@@ -328,7 +363,9 @@ export function timeout(ms: number, cause?: Error): Observable<never> {
  * @internal
  */
 export const UTILITY_WORLD_NAME =
-  '__puppeteer_utility_world__' + packageVersion;
+  // rebrowser-patches: change utility world name
+  process.env['REBROWSER_PATCHES_UTILITY_WORLD_NAME'] !== '0' ? (process.env['REBROWSER_PATCHES_UTILITY_WORLD_NAME'] || 'util') :
+    '__puppeteer_utility_world__' + packageVersion;
 
 /**
  * @internal
@@ -339,7 +376,14 @@ export const SOURCE_URL_REGEX =
  * @internal
  */
 export function getSourceUrlComment(url: string): string {
-  return `//# sourceURL=${url}`;
+  // rebrowser-patches: by default add no sourceURL, so stack frames of evaluated code are plain "<anonymous>" like any
+  // injected script (Puppeteer's "pptr:" URLs, or any fixed replacement name, would identify the library).
+  // REBROWSER_PATCHES_SOURCE_URL=<name> uses that name instead, REBROWSER_PATCHES_SOURCE_URL=0 keeps "pptr:" URLs.
+  const sourceUrl = process.env['REBROWSER_PATCHES_SOURCE_URL'];
+  if (sourceUrl === '0') {
+    return `//# sourceURL=${url}`;
+  }
+  return sourceUrl ? `//# sourceURL=${sourceUrl}` : '';
 }
 
 /**

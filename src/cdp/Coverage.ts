@@ -252,10 +252,19 @@ export class JSCoverage {
     this.#subscriptions = subscriptions;
     const clientEmitter = subscriptions.use(new EventEmitter(this.#client));
     clientEmitter.on('Debugger.scriptParsed', this.#onScriptParsed.bind(this));
-    clientEmitter.on(
-      'Runtime.executionContextsCleared',
-      this.#onExecutionContextsCleared.bind(this),
-    );
+    if (process.env['REBROWSER_PATCHES_RUNTIME_FIX_MODE'] === '0') {
+      clientEmitter.on(
+        'Runtime.executionContextsCleared',
+        this.#onExecutionContextsCleared.bind(this),
+      );
+    } else {
+      // rebrowser-patches: there are no Runtime events
+      clientEmitter.on('Page.frameNavigated', event => {
+        if (!event.frame.parentId) {
+          this.#onExecutionContextsCleared();
+        }
+      });
+    }
     try {
       await Promise.all([
         this.#client.send('Profiler.enable'),
@@ -400,10 +409,19 @@ export class CSSCoverage {
     this.#eventListeners = eventListeners;
     const clientEmitter = eventListeners.use(new EventEmitter(this.#client));
     clientEmitter.on('CSS.styleSheetAdded', this.#onStyleSheet.bind(this));
-    clientEmitter.on(
-      'Runtime.executionContextsCleared',
-      this.#onExecutionContextsCleared.bind(this),
-    );
+    if (process.env['REBROWSER_PATCHES_RUNTIME_FIX_MODE'] === '0') {
+      clientEmitter.on(
+        'Runtime.executionContextsCleared',
+        this.#onExecutionContextsCleared.bind(this),
+      );
+    } else {
+      // rebrowser-patches: there are no Runtime events
+      clientEmitter.on('Page.frameNavigated', event => {
+        if (!event.frame.parentId) {
+          this.#onExecutionContextsCleared();
+        }
+      });
+    }
 
     try {
       await Promise.all([

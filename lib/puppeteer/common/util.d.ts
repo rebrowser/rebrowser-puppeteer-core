@@ -40,6 +40,22 @@ export declare const getSourcePuppeteerURLIfAvailable: <T extends NonNullable<un
 /**
  * @internal
  */
+export declare const rebrowserSetUserGesture: <T extends object>(pageFunction: T, userGesture: boolean) => T;
+/**
+ * @internal
+ */
+export declare const rebrowserGetUserGesture: (pageFunction: unknown, isPageWorld: boolean) => boolean;
+/**
+ * rebrowser-patches: a script of Puppeteer itself that may use the command line
+ * API of the browser.
+ *
+ * @internal
+ */
+export declare class RebrowserCommandLineScript extends String {
+}
+/**
+ * @internal
+ */
 export declare const isString: (obj: unknown) => obj is string;
 /**
  * @internal

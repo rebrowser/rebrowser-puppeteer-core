@@ -14,6 +14,7 @@ import {
 } from '../api/ElementHandle.js';
 import {DEBUG_PREFIXES, type Logger} from '../common/Debug.js';
 import type {AwaitableIterable} from '../common/types.js';
+import {rebrowserSetUserGesture} from '../common/util.js';
 import {environment} from '../environment.js';
 import {assert} from '../util/assert.js';
 import {AsyncIterableUtil} from '../util/AsyncIterableUtil.js';
@@ -107,9 +108,13 @@ export class CdpElementHandle<
     this: CdpElementHandle<HTMLInputElement>,
     ...files: string[]
   ): Promise<void> {
-    const isMultiple = await this.evaluate(element => {
+    // rebrowser-patches: choosing a file is an action of the user
+    const readMultiple = (element: HTMLInputElement) => {
       return element.multiple;
-    });
+    };
+    const isMultiple = await this.evaluate(
+      rebrowserSetUserGesture(readMultiple, true),
+    );
     assert(
       files.length <= 1 || isMultiple,
       'Multiple file uploads only work with <input type=file multiple>',
@@ -138,7 +143,7 @@ export class CdpElementHandle<
     if (files.length === 0) {
       // XXX: These events should converted to trusted events. Perhaps do this
       // in `DOM.setFileInputFiles`?
-      await this.evaluate(element => {
+      const clearFiles = (element: HTMLInputElement) => {
         element.files = new DataTransfer().files;
 
         // Dispatch events for this case because it should behave akin to a user action.
@@ -146,7 +151,8 @@ export class CdpElementHandle<
           new Event('input', {bubbles: true, composed: true}),
         );
         element.dispatchEvent(new Event('change', {bubbles: true}));
-      });
+      };
+      await this.evaluate(rebrowserSetUserGesture(clearFiles, true));
       return;
     }
 

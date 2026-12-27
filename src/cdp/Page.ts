@@ -104,6 +104,7 @@ import {
   createConsoleMessage,
   createRemoteException,
   pageBindingInitString,
+  rebrowserPageBindingInitString,
 } from './utils.js';
 import {WebMCP} from './WebMCP.js';
 import {CdpWebWorker} from './WebWorker.js';
@@ -963,7 +964,15 @@ export class CdpPage extends Page {
         `Failed to add page binding with name ${name}: window['${name}'] already exists!`,
       );
     }
-    const source = pageBindingInitString('exposedFun', name);
+    // rebrowser-patches: see rebrowserAddPageBinding()
+    const isPatched = process.env['REBROWSER_PATCHES_RUNTIME_FIX_MODE'] !== '0';
+    const prefix = isPatched ? this.#frameManager._rebrowserPrefix : undefined;
+    const source = prefix
+      ? rebrowserPageBindingInitString(name, prefix, false)
+      : pageBindingInitString('exposedFun', name);
+    const newDocumentSource = prefix
+      ? rebrowserPageBindingInitString(name, prefix, true)
+      : source;
     let binding: Binding;
     switch (typeof pptrFunction) {
       case 'function':
@@ -972,6 +981,7 @@ export class CdpPage extends Page {
           pptrFunction as (...args: unknown[]) => unknown,
           source,
           this.logger,
+          {prefix},
         );
         break;
       default:
@@ -980,12 +990,13 @@ export class CdpPage extends Page {
           pptrFunction.default as (...args: unknown[]) => unknown,
           source,
           this.logger,
+          {prefix},
         );
         break;
     }
     this.#bindings.set(name, binding);
     const [{identifier}] = await Promise.all([
-      this.#frameManager.evaluateOnNewDocument(source),
+      this.#frameManager.evaluateOnNewDocument(newDocumentSource, isPatched),
       this.#frameManager.addExposedFunctionBinding(binding),
     ]);
     this.#exposedFunctions.set(name, identifier);
@@ -1185,6 +1196,14 @@ export class CdpPage extends Page {
     event: Protocol.Runtime.ConsoleAPICalledEvent,
     values?: JSHandle[],
   ): void {
+    // rebrowser-patches: a call of an exposed function, see rebrowserAddPageBinding()
+    if (
+      String(event.args[0]?.value).startsWith(
+        this.#frameManager._rebrowserPrefix,
+      )
+    ) {
+      return;
+    }
     if (!values) {
       values = event.args.map(arg => {
         return world.createCdpHandle(arg);

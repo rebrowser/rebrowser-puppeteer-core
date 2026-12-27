@@ -27,7 +27,10 @@ import type {
   HandleFor,
   NodeFor,
 } from '../common/types.js';
-import {withSourcePuppeteerURLIfNone} from '../common/util.js';
+import {
+  rebrowserSetUserGesture,
+  withSourcePuppeteerURLIfNone,
+} from '../common/util.js';
 import {environment} from '../environment.js';
 import {assert} from '../util/assert.js';
 import {throwIfDisposed} from '../util/decorators.js';
@@ -431,9 +434,11 @@ export abstract class Frame extends EventEmitter<FrameEvents> {
    */
   #document(): Promise<ElementHandle<Document>> {
     if (!this.#_document) {
-      this.#_document = this.mainRealm().evaluateHandle(() => {
-        return document;
-      });
+      this.#_document = this.mainRealm().evaluateHandle(
+        rebrowserSetUserGesture(() => {
+          return document;
+        }, false),
+      );
     }
     return this.#_document;
   }
@@ -821,7 +826,12 @@ export abstract class Frame extends EventEmitter<FrameEvents> {
    */
   @throwIfDetached
   async content(): Promise<string> {
-    return await this.evaluate(() => {
+    // rebrowser-patches: read it in Puppeteer's own world, the page could notice or change it in its own
+    const realm =
+      process.env['REBROWSER_PATCHES_RUNTIME_FIX_MODE'] === '0'
+        ? this.mainRealm()
+        : this.isolatedRealm();
+    return await realm.evaluate(() => {
       let content = '';
       for (const node of document.childNodes) {
         switch (node) {
@@ -939,14 +949,17 @@ export abstract class Frame extends EventEmitter<FrameEvents> {
 
     if (path) {
       content = await environment.value.readFile(path, 'utf8');
-      content += `//# sourceURL=${path.replace(/\n/g, '')}`;
+      // rebrowser-patches: the page can read this comment, and it names a local file
+      if (process.env['REBROWSER_PATCHES_SOURCE_URL'] === '0') {
+        content += `//# sourceURL=${path.replace(/\n/g, '')}`;
+      }
     }
 
     type = type ?? 'text/javascript';
 
     return await this.mainRealm().transferHandle(
       await this.isolatedRealm().evaluateHandle(
-        async ({url, id, type, content}) => {
+        rebrowserSetUserGesture(async ({url, id, type, content}: {url?: string; id?: string; type: string; content: string}) => {
           return await new Promise<HTMLScriptElement>((resolve, reject) => {
             const script = document.createElement('script');
             script.type = type;
@@ -976,7 +989,7 @@ export abstract class Frame extends EventEmitter<FrameEvents> {
               resolve(script);
             }
           });
-        },
+        }, true),
         {...options, type, content},
       ),
     );
@@ -1019,7 +1032,10 @@ export abstract class Frame extends EventEmitter<FrameEvents> {
 
     if (path) {
       content = await environment.value.readFile(path, 'utf8');
-      content += '/*# sourceURL=' + path.replace(/\n/g, '') + '*/';
+      // rebrowser-patches: the page can read this comment, and it names a local file
+      if (process.env['REBROWSER_PATCHES_SOURCE_URL'] === '0') {
+        content += '/*# sourceURL=' + path.replace(/\n/g, '') + '*/';
+      }
       options = {...options, content};
     }
 

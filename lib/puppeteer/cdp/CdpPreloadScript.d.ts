@@ -9,6 +9,7 @@ import type { CdpFrame } from './Frame.js';
  */
 export declare class CdpPreloadScript {
     #private;
+    _rebrowserIsCommandLineScript: boolean;
     constructor(mainFrame: CdpFrame, id: string, source: string);
     get id(): string;
     get source(): string;

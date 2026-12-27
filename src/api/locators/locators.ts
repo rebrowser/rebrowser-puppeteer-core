@@ -40,7 +40,11 @@ import type {
   InnerParams,
   NodeFor,
 } from '../../common/types.js';
-import {fromAbortSignal, timeout} from '../../common/util.js';
+import {
+  fromAbortSignal,
+  rebrowserSetUserGesture,
+  timeout,
+} from '../../common/util.js';
 import type {
   BoundingBox,
   ClickOptions,
@@ -351,7 +355,7 @@ export abstract class Locator<T> extends EventEmitter<LocatorEvents> {
     return defer(() => {
       // Note we don't use waitForFunction because that relies on RAF.
       return from(
-        handle.evaluate(element => {
+        handle.evaluate(rebrowserSetUserGesture((element: Element) => {
           return new Promise<[BoundingBox, BoundingBox]>(resolve => {
             window.requestAnimationFrame(() => {
               const rect1 = element.getBoundingClientRect();
@@ -374,7 +378,7 @@ export abstract class Locator<T> extends EventEmitter<LocatorEvents> {
               });
             });
           });
-        }),
+        }, false)),
       );
     }).pipe(
       first(([rect1, rect2]) => {
@@ -739,14 +743,17 @@ export abstract class Locator<T> extends EventEmitter<LocatorEvents> {
       mergeMap(handle => {
         return from(
           handle.evaluate(
-            (el, scrollTop, scrollLeft) => {
-              if (scrollTop !== undefined) {
-                el.scrollTop = scrollTop;
-              }
-              if (scrollLeft !== undefined) {
-                el.scrollLeft = scrollLeft;
-              }
-            },
+            rebrowserSetUserGesture(
+              (el: Element, scrollTop?: number, scrollLeft?: number) => {
+                if (scrollTop !== undefined) {
+                  el.scrollTop = scrollTop;
+                }
+                if (scrollLeft !== undefined) {
+                  el.scrollLeft = scrollLeft;
+                }
+              },
+              false,
+            ),
             options?.scrollTop,
             options?.scrollLeft,
           ),

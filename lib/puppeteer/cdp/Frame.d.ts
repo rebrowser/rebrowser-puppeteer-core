@@ -29,6 +29,12 @@ export declare class CdpFrame extends Frame {
     #private;
     _frameManager: FrameManager;
     _loaderId: string;
+    _rebrowserIsNew: boolean;
+    _rebrowserKey?: string;
+    _rebrowserEmptyLoaderId?: string;
+    _rebrowserSetReady(isNewDocument?: boolean): void;
+    _rebrowserIsUsed(wait?: boolean): Promise<boolean>;
+    _rebrowserWatch(): void;
     _lifecycleEvents: Set<string>;
     _id: string;
     _parentId?: string;

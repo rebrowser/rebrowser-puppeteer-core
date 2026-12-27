@@ -40,6 +40,8 @@ export declare class FrameManager extends EventEmitter<FrameManagerEvents> {
     registerSpeculativeSession(client: CdpCDPSession): Promise<void>;
     private setupEventListeners;
     initialize(client: CDPSession, frame?: CdpFrame | null): Promise<void>;
+    _rebrowserEventsHandled(): Promise<void>;
+    _rebrowserPrefix: string;
     page(): CdpPage;
     browser(): Browser;
     worker(client: CDPSession): WebWorker | null;
@@ -54,7 +56,7 @@ export declare class FrameManager extends EventEmitter<FrameManagerEvents> {
     setInputVisualization(options: InputVisualizationOptions | null): Promise<void>;
     addExposedFunctionBinding(binding: Binding): Promise<void>;
     removeExposedFunctionBinding(binding: Binding): Promise<void>;
-    evaluateOnNewDocument(source: string): Promise<NewDocumentScriptEvaluation>;
+    evaluateOnNewDocument(source: string, rebrowserIsCommandLineScript?: boolean): Promise<NewDocumentScriptEvaluation>;
     removeScriptToEvaluateOnNewDocument(identifier: string): Promise<void>;
     onAttachedToTarget(target: CdpTarget): void;
     onDetachedFromTarget(target: CdpTarget): void;
